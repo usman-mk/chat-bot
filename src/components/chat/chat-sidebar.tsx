@@ -11,7 +11,9 @@ import {
   SidebarMenu,
   SidebarMenuButton,
 } from "@/components/ui/sidebar";
+import { useRouter } from "next/navigation";
 import { PlusIcon, Search } from "lucide-react";
+import { createClient } from "@/lib/supabase/client";
 
 // Initial conversation history
 const conversationHistory = [
@@ -99,7 +101,15 @@ const conversationHistory = [
   },
 ];
 
+const supabase = await createClient();
+
 function ChatSidebar({ email }: { email: string }) {
+  const router = useRouter();
+  const onLogout = async () => {
+    await supabase.auth.signOut();
+    router.replace("/auth/login");
+  };
+
   return (
     <Sidebar>
       <SidebarHeader className="flex flex-row items-center justify-between gap-2 px-2 py-4">
@@ -137,15 +147,21 @@ function ChatSidebar({ email }: { email: string }) {
         ))}
       </SidebarContent>
       <SidebarFooter>
-        <div className="px-4">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            onLogout();
+          }}
+        >
           <Button
+            type="submit"
             variant="outline"
             className="mb-4 flex w-full items-center gap-2"
           >
             <PlusIcon className="size-4" />
             <span>Logout</span>
           </Button>
-        </div>
+        </form>
       </SidebarFooter>
     </Sidebar>
   );

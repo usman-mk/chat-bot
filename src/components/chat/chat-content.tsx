@@ -36,10 +36,11 @@ import {
   Trash,
 } from "lucide-react";
 import { Loader } from "@/components/ui/loader";
+import { ResponseStream } from "../ui/response-stream";
 
 function ChatContent() {
   const { messages, input, handleInputChange, handleSubmit, status } = useChat({
-    api: "/api/chat/tool-history",
+    api: "/api/chat/tool-rag",
     streamProtocol: "text",
   });
 
@@ -72,12 +73,15 @@ function ChatContent() {
                 >
                   {isAssistant ? (
                     <div className="group flex w-full flex-col gap-0">
-                      <MessageContent
-                        className="text-foreground prose flex-1 rounded-lg bg-transparent p-0"
-                        markdown
-                      >
-                        {message.content.replace(/\\n/g, "  \n")}
-                      </MessageContent>
+                      <div className="text-foreground prose flex-1 rounded-lg bg-transparent p-0">
+                        <ResponseStream
+                          textStream={JSON.parse(message.content)}
+                          mode="typewriter"
+                          speed={20}
+                          as="p"
+                          className="whitespace-pre-line"
+                        />
+                      </div>
                       <MessageActions
                         className={cn(
                           "-ml-2.5 flex gap-0 opacity-0 transition-opacity duration-150 group-hover:opacity-100",

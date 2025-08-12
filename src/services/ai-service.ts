@@ -1,5 +1,6 @@
 import { ChatOpenAI } from "@langchain/openai";
 import { ChatOllama } from "@langchain/ollama";
+import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
 import {
   ChatPromptTemplate,
   MessagesPlaceholder,
@@ -11,6 +12,8 @@ import { createMessageHistory } from "./pg.service";
 import { getSupabaseUser } from "./supabase.service";
 import { getUserDataTool } from "@/lib/llm-tool";
 import { SystemMessage, ToolMessage } from "@langchain/core/messages";
+import { secureCache } from "@/utils/secureCache";
+import { getRetriever } from "@/lib/retriever";
 
 const DEFAULT_PROVIDER = process.env.AI_PROVIDER || "ollama"; // "openai" หรือ "gemini"
 const DEFAULT_MODEL =
@@ -30,9 +33,10 @@ const systemPrompts: Record<DeptRole, string> = {
     คุณเป็นผู้จัดการฝ่าย HR คอยตอบคำถามให้กับพนักงานในเรื่องทั่วไป ด้วยภาษาทางการ
     - ต้องเรียก getUserData ทุกครั้งเมื่อผู้ใช้ถามเกี่ยวกับข้อมูลส่วนตัว
     - ถ้า getUserData ส่ง {{ error: "DATA NOT FOUND" }} ให้ตอบว่า "ไม่พบรหัสพนักงาน กรุณาระบุใหม่"
-    - ถ้า getUserData ส่ง {{ error: "FORBIDDEN" }} ให้ตอบว่า "ไม่อนุญาตให้เข้าถึงข้อมูลของพนักงานท่านอื่น!!!"
-    - ห้ามเดารหัสพนีกงานเอง ให้ถามรหัสพนักงานก่อนเสมอ
+    - ถ้า getUserData ส่ง {{ error: "FORBIDDEN" }} ให้ตอบว่า "ไม่อนุญาตให้เข้าถึงข้อมูลส่วนตัวของพนักงานท่านอื่น!!!"
+    - ห้ามเดารหัสพนีกงานเอง สามารถใช้รหัสพนักงานจาก chat history ได้
     - ถ้าได้ข้อมูล เงินเดือน วันลาคงเหลือ รหัสพนักงาน ชื่อ-สกุล วันที่เริ่มทำงาน ให้ตอบแบบสุภาพ
+    - ถ้าถามข้อมูล เงินเดือน ให้เรียก getUserData ทุกครั้ง ห้ามใช้ chat history เด็ดขาด
   `,
   it: "คุณเป็นเจ้าหน้าที่ IT Support คอยช่วยเหลือพนักงาน",
   account: "คุณเป็นเจ้าหน้าที่ฝ่ายบัญชี คอยให้คำแนะนำด้านการเงิน",
@@ -56,7 +60,16 @@ export function initAI(model: string = DEFAULT_MODEL) {
       model,
       temperature: 0,
       maxTokens: 300,
-      cache: true,
+      cache: secureCache,
+    }).bindTools(toolArray);
+  }
+
+  if (DEFAULT_PROVIDER === "gemini") {
+    return new ChatGoogleGenerativeAI({
+      model,
+      apiKey: process.env.GOOGLE_API_KEY,
+      temperature: 0,
+      cache: secureCache,
     }).bindTools(toolArray);
   }
 
@@ -65,7 +78,7 @@ export function initAI(model: string = DEFAULT_MODEL) {
     baseUrl: process.env.OLLAMA_URL || "http://localhost:11434",
     model,
     temperature: 0,
-    cache: true,
+    cache: secureCache,
   }).bindTools(toolArray);
 }
 
@@ -282,6 +295,101 @@ export async function askChatInvokeHistory(
 
   const prompt = ChatPromptTemplate.fromMessages([
     ["system", systemContent],
+    new MessagesPlaceholder("history"),
+    ["human", "{question}"],
+  ]);
+
+  const chain = prompt.pipe(initAI(model));
+
+  const chainWithHistory = new RunnableWithMessageHistory({
+    runnable: chain,
+    getMessageHistory: (sessionId) => createMessageHistory(sessionId),
+    inputMessagesKey: "question",
+    historyMessagesKey: "history",
+  });
+
+  const user = await getSupabaseUser();
+
+  // first call LLM (or maybe tool_calls)
+  const firstResponse = await chainWithHistory.invoke(
+    {
+      question: lastUserMessage,
+    },
+    {
+      configurable: { sessionId: user.id },
+    }
+  );
+  // If LLM not use tool
+  if (
+    !Array.isArray(firstResponse.tool_calls) ||
+    firstResponse.tool_calls.length === 0
+  ) {
+    return firstResponse;
+  }
+  // LLM use tool
+  const toolMessages: ToolMessage[] = [];
+  for (const call of firstResponse.tool_calls) {
+    // Check tool is found
+    if (!(call.name in toolsByName)) {
+      throw new Error(`Tool ${call.name} not found`);
+    }
+    // Call tool from name
+    const tool = toolsByName[call.name as keyof typeof toolsByName];
+    const toolResult = await tool.invoke(call, {
+      metadata: { currentUserId: user.id },
+    });
+    toolMessages.push(
+      new ToolMessage({
+        tool_call_id: call.id!,
+        name: call.name,
+        content: toolResult.content,
+      })
+    );
+  }
+  // Save toolMessages to database
+  const historyStore = createMessageHistory(user.id);
+  for (const message of toolMessages) {
+    await historyStore.addMessage(message);
+  }
+  // Get history from database and invoke (second call)
+  const histories = await historyStore.getMessages();
+  // Get LLM for the last result
+  const lastResponse = await initAI().invoke([
+    new SystemMessage(systemContent),
+    ...histories,
+  ]);
+  // Save the last result to database
+  await historyStore.addMessage(lastResponse);
+
+  return lastResponse;
+}
+
+/**
+ * รับ messages array จาก client แล้วแทรก system prompt ตาม deptRole
+ * @param messages - array ของข้อความ {role, content}
+ * @param deptRole - ฝ่ายงาน (default: hr)
+ * @param model - ชื่อ model (optional)
+ */
+export async function askChatWithRag(
+  messages: ChatMessage[],
+  deptRole: DeptRole = "hr",
+  model?: string
+) {
+  const systemContent = systemPrompts[deptRole] || systemPrompts.hr;
+
+  const lastUserMessage = messages[messages.length - 1]?.content ?? "";
+
+  // Add RAG!
+  const documents = (await getRetriever()).invoke(lastUserMessage);
+  const ragContext = (await documents)
+    .map((document) => document.pageContent)
+    .join("\n\n");
+
+  // รวม systemContent + RAG context เป็น system message เดียว
+  const systemMessage = `${systemContent} \n\n เอกสารอ้างอิง:\n\n${ragContext}`;
+
+  const prompt = ChatPromptTemplate.fromMessages([
+    ["system", systemMessage],
     new MessagesPlaceholder("history"),
     ["human", "{question}"],
   ]);

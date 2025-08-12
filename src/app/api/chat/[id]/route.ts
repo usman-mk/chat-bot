@@ -1,14 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { askTemplateWithRole } from "@/services/ai-service";
 
-interface Params {
-  id: string;
-}
-
-export async function POST(req: NextRequest, { params }: { params: Params }) {
+export async function POST(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
   try {
     const { deptRole, question } = await req.json();
-    const { id } = params;
+    const { id } = await params;
 
     if (!question) {
       return NextResponse.json(

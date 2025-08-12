@@ -9,7 +9,7 @@ const getUserDataTool = tool(
   async ({ code }, options): Promise<string> => {
     const currentUserId = options?.metadata?.currentUserId as string;
 
-    const res = await fetch(process.env.API_URL + `user/${code}`);
+    const res = await fetch(process.env.APP_URL + `/api/user/${code}`);
     if (res.status === 404) {
       return JSON.stringify({ error: "DATA NOT FOUND" });
     }
